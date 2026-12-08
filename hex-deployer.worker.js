@@ -3183,9 +3183,9 @@ function renderDashboardPage(options) {
                 <p class="card-desc" style="margin: 6px 0 0;">Workers cannot open sockets to Cloudflare IPs, so sites behind Cloudflare CDN fail on a direct dial. When that happens the Worker retries through this non-Cloudflare relay. Port defaults to the target port. Ignored while an upstream chain is enabled.</p>
                 <label style="display:flex;gap:8px;align-items:flex-start;margin-top:10px;font-size:13px;">
                   <input type="checkbox" name="userProxyEgress" value="1" \${settings.userProxyEgress ? "checked" : ""} style="margin-top:2px;" />
-                  <span>Use each user's Proxy IP as their fallback relay</span>
+                  <span>Let each user's Proxy IP decide their exit path</span>
                 </label>
-                <p class="card-desc" style="margin: 4px 0 0 26px;">Off by default. Direct connections are tried first. If direct access fails (commonly for Cloudflare-hosted sites), retry using this user's Proxy IP; otherwise use the global relay. This is failure-based fallback, not strict CDN detection. Proxy IP does not appear as the subscription address and does not guarantee a country.</p>
+                <p class="card-desc" style="margin: 4px 0 0 26px;">Off by default. A per-user Proxy IP never appears in the subscription address; it only changes where that user's traffic leaves from. Enable this only when that relay fronts <em>every</em> destination — a Cloudflare-only relay breaks all other sites.</p>
               </div>
 
               <div class="form-group">
@@ -5391,13 +5391,11 @@ async function handleHexUserEgressApi(request, env2) {
   const results = [];
   for (const p of paths) results.push({ key: p.key, label: p.label, addr: p.addr, ...(await hexProbeExitIp(settings, p.addr, false)) });
   // مسیری که در عمل استفاده می‌شود
-  const effective = settings.chainEnabled ? "chain" : "direct";
+  const effective = settings.chainEnabled ? "chain" : (own && settings.userProxyEgress) ? "proxyIp" : "direct";
   return json({
     ok: true,
     user: { id: u.id, name: u.name, cc: u.cc, proxyIp: own },
     settings: { relayIp: globalRelay, userProxyEgress: !!settings.userProxyEgress, chainEnabled: !!settings.chainEnabled, nat64: settings.nat64Prefixes.length },
-    fallbackProxyIp: settings.userProxyEgress ? (own || globalRelay) : globalRelay,
-    routingMode: settings.chainEnabled ? "chain" : "direct-first-fallback",
     effective,
     effectiveLabel: effective === "proxyIp" ? "Proxy IP \\u06a9\\u0627\\u0631\\u0628\\u0631" : effective === "chain" ? "\\u0632\\u0646\\u062c\\u06cc\\u0631\\u0647\\u0654 upstream" : "\\u0645\\u0633\\u062a\\u0642\\u06cc\\u0645 + NAT64/relay \\u0628\\u0631\\u0627\\u06cc \\u0633\\u0627\\u06cc\\u062a\\u200c\\u0647\\u0627\\u06cc \\u06a9\\u0644\\u0627\\u062f\\u0641\\u0644\\u0631\\u06cc",
     results
@@ -7294,7 +7292,7 @@ async function handleWebSocketProxy(request, env2, ctx) {
     if (!hexValidEgress(ssEgress)) ssEgress = "";
     if (ssEgress) ssSettings = hexSettingsWithEgress(ssSettings, ssEgress);
   }
-  const sessionPromise = (ssRequest ? serveShadowsocks(serverWs, ssSettings, Object.assign((host, port, viaRelay) => establishOutboundSocket(host, port, ssSettings, viaRelay), { canRelay: canFallback(ssSettings), startViaRelay: false }), earlyData) : handleProxySession(serverWs, env2, earlyData)).catch((err) => {
+  const sessionPromise = (ssRequest ? serveShadowsocks(serverWs, ssSettings, Object.assign((host, port, viaRelay) => establishOutboundSocket(host, port, ssSettings, viaRelay), { canRelay: canFallback(ssSettings), startViaRelay: !!ssEgress }), earlyData) : handleProxySession(serverWs, env2, earlyData)).catch((err) => {
     console.warn("Proxy session error:", err?.message || err);
     try {
       serverWs.close(1011, "Internal Error");
@@ -7704,13 +7702,17 @@ async function handleProxySession(ws, env2, earlyData) {
         }
       } catch (e) {}
       const canRelay = canFallback(settings);
-      // Direct first. The authenticated user's relay replaces (not precedes)
-      // the global fallback. Never try a different user's relay.
-      const tryOrder = [{ via: false, addr: "" }];
-      const fallbackAddr = String(egressAddr || settings.relayIp || "").trim();
-      if (fallbackAddr || canRelay) tryOrder.push({ via: true, addr: fallbackAddr });
+      const startViaRelay = !!egressAddr && egressExplicit;
+      // ── ترتیب تلاش ──
+      // Proxy IP اختصاصی کاربر = قصد صریح → اول
+      // relayIp سراسری = فقط fallback (رفتار اصلی، بدون رگرسیون)
+      const tryOrder = [];
+      if (egressExplicit && egressAddr) tryOrder.push({ via: true, addr: egressAddr });
+      tryOrder.push({ via: false, addr: "" });                       // آی‌پی‌تمیز / مستقیم
+      if (canRelay) tryOrder.push({ via: true, addr: String(settings.relayIp || "").trim() });
+      if (!egressExplicit && egressAddr) tryOrder.push({ via: true, addr: egressAddr });
       let tryIdx = 0;
-      let egressCur = "";
+      let egressCur = startViaRelay ? egressAddr : "";
       const settingsFor = (addr) => (addr ? hexSettingsWithEgress(settings, addr) : settings);
       const dial = async (viaRelay) => {
         if (remoteSocket) {
